@@ -23,7 +23,7 @@ jobs:
       - name: Generate Android project files
         run: flutter create --project-name bms_url_tracker --platforms=android .
 
-      - name: Configure Android permissions, SDK 34, and desugaring
+      - name: Configure Android permissions, SDK 36, and desugaring
         run: |
           sed -i '/<application/i \    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />' android/app/src/main/AndroidManifest.xml
           if [ -f android/app/build.gradle.kts ]; then
