@@ -18,49 +18,24 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.0'
           channel: 'stable'
 
       - name: Generate Android project files
-        run: flutter create --platforms=android .
+        run: flutter create --project-name bms_url_tracker --platforms=android .
 
-      - name: Patch AndroidManifest and Gradle for notifications & SDK 34
+      - name: Configure Android permissions, SDK 34, and desugaring
         run: |
-          python3 -c '
-          # 1. Add permissions to AndroidManifest.xml
-          manifest_path = "android/app/src/main/AndroidManifest.xml"
-          with open(manifest_path, "r") as f:
-              manifest = f.read()
-          perms = """    <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-          """
-          if "POST_NOTIFICATIONS" not in manifest:
-              manifest = manifest.replace("<application", perms + "    <application", 1)
-          with open(manifest_path, "w") as f:
-              f.write(manifest)
-
-          # 2. Patch build.gradle (Groovy) or build.gradle.kts (Kotlin)
-          import os
-          if os.path.exists("android/app/build.gradle.kts"):
-              gradle_path = "android/app/build.gradle.kts"
-              with open(gradle_path, "r") as f:
-                  g = f.read()
-              g = g.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 34")
-              g = g.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true")
-              g += "\ndependencies {\n    coreLibraryDesugaring(\"com.android.tools:desugar_jdk_libs:2.0.4\")\n}\n"
-              with open(gradle_path, "w") as f:
-                  f.write(g)
-          else:
-              gradle_path = "android/app/build.gradle"
-              with open(gradle_path, "r") as f:
-                  g = f.read()
-              g = g.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 34")
-              g = g.replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 34")
-              g = g.replace("compileOptions {", "compileOptions {\n        coreLibraryDesugaringEnabled true")
-              g += "\ndependencies {\n    coreLibraryDesugaring \"com.android.tools:desugar_jdk_libs:2.0.4\"\n}\n"
-              with open(gradle_path, "w") as f:
-                  f.write(g)
-          '
+          sed -i '/<application/i \    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />' android/app/src/main/AndroidManifest.xml
+          if [ -f android/app/build.gradle.kts ]; then
+            sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 34/g' android/app/build.gradle.kts
+            sed -i 's/compileOptions {/compileOptions {\n        isCoreLibraryDesugaringEnabled = true/g' android/app/build.gradle.kts
+            printf '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n' >> android/app/build.gradle.kts
+          else
+            sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 34/g' android/app/build.gradle
+            sed -i 's/compileSdkVersion flutter.compileSdkVersion/compileSdkVersion 34/g' android/app/build.gradle
+            sed -i 's/compileOptions {/compileOptions {\n        coreLibraryDesugaringEnabled true/g' android/app/build.gradle
+            printf '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n}\n' >> android/app/build.gradle
+          fi
 
       - name: Get dependencies
         run: flutter pub get
