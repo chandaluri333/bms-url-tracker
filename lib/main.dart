@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
@@ -70,7 +71,11 @@ class TrackedMovie {
     this.lastChecked = 'Never',
   });
 
-  /// Constructs the live showtimes URL for the target date
+  /// Whole-city movie landing page (detects bookings opening for ANY date/theatre)
+  String get moviePageUrl =>
+      'https://in.bookmyshow.com/movies/$city/$slug/$id';
+
+  /// Date-specific showtimes URL
   String get buyTicketsUrl =>
       'https://in.bookmyshow.com/movies/$city/$slug/buytickets/$id/$targetDate';
 
@@ -102,9 +107,6 @@ class TrackedMovie {
 }
 
 class BmsUrlParser {
-  /// Parses URLs like:
-  /// https://in.bookmyshow.com/movies/hyderabad/avengers-doomsday/ET00439706
-  /// or https://in.bookmyshow.com/movies/hyderabad/avengers-doomsday/buytickets/ET00439706/20261217
   static TrackedMovie? parse(String rawUrl, String targetDate) {
     final uri = Uri.tryParse(rawUrl.trim());
     if (uri == null || !uri.host.contains('bookmyshow.com')) return null;
@@ -151,18 +153,19 @@ class _TrackerHomeScreenState extends State<TrackerHomeScreen> {
     text: 'https://in.bookmyshow.com/movies/hyderabad/avengers-doomsday/ET00439706',
   );
   final TextEditingController _dateController = TextEditingController(
-    text: '20261217', // Release date: 17 Dec 2026
+    text: '20261217',
   );
 
   List<TrackedMovie> _watchlist = [];
   Timer? _pollingTimer;
   bool _isChecking = false;
+  bool _fastMode = true; // true = 15s + jitter, false = 60s + jitter
 
   @override
   void initState() {
     super.initState();
     _loadWatchlist();
-    _start60SecondMonitor();
+    _startSequentialMonitor();
   }
 
   @override
@@ -192,10 +195,17 @@ class _TrackerHomeScreenState extends State<TrackerHomeScreen> {
     );
   }
 
-  void _start60SecondMonitor() {
+  /// Sequential monitor: waits for check completion, then adds 2-5s random jitter
+  void _startSequentialMonitor({int? cooldownSeconds}) {
     _pollingTimer?.cancel();
-    _pollingTimer = Timer.periodic(const Duration(seconds: 60), (_) {
-      _checkAllActiveMovies();
+    final baseSeconds = cooldownSeconds ?? (_fastMode ? 15 : 60);
+    final jitterSeconds = 2 + Random().nextInt(4); // Random 2 to 5 seconds
+
+    _pollingTimer = Timer(Duration(seconds: baseSeconds + jitterSeconds), () async {
+      await _checkAllActiveMovies();
+      if (mounted) {
+        _startSequentialMonitor();
+      }
     });
   }
 
@@ -236,33 +246,52 @@ class _TrackerHomeScreenState extends State<TrackerHomeScreen> {
 
   Future<void> _checkSingleMovie(TrackedMovie movie) async {
     final nowStr = DateFormat('hh:mm:ss a').format(DateTime.now());
+    final headers = {
+      'User-Agent':
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-IN,en;q=0.9',
+    };
+
     try {
-      final response = await http.get(
-        Uri.parse(movie.buyTicketsUrl),
-        headers: {
-          'User-Agent':
-              'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-IN,en;q=0.9',
-        },
-      ).timeout(const Duration(seconds: 15));
+      // 1. Check whole-city movie page (catches bookings opening for ANY date)
+      final cityResponse = await http
+          .get(Uri.parse(movie.moviePageUrl), headers: headers)
+          .timeout(const Duration(seconds: 15));
 
-      final body = response.body;
-      final finalPath = response.request?.url.path ?? '';
+      if (cityResponse.statusCode == 403 || cityResponse.statusCode == 429) {
+        setState(() {
+          movie.lastChecked = nowStr;
+          movie.statusMessage =
+              'Rate-limited (${cityResponse.statusCode}) - pausing 5 min';
+        });
+        _startSequentialMonitor(cooldownSeconds: 300);
+        await _saveWatchlist();
+        return;
+      }
 
-      // Detection logic:
-      // 1. BMS redirects buytickets -> movie details page if bookings are closed.
-      // 2. When open, the page stays on /buytickets/ and includes venue/showtime data.
+      final cityBody = cityResponse.body;
+      final cityBookingsOpen =
+          cityBody.contains('/buytickets/${movie.id}') ||
+          cityBody.contains('"Book tickets"') ||
+          cityBody.contains('>Book tickets<');
+
+      // 2. Also check the specific target date showtimes endpoint
+      final dateResponse = await http
+          .get(Uri.parse(movie.buyTicketsUrl), headers: headers)
+          .timeout(const Duration(seconds: 15));
+
+      final finalPath = dateResponse.request?.url.path ?? '';
       final stayedOnBuyTickets = finalPath.contains('/buytickets/');
-      final hasShowtimeMarkers = body.contains('data-online="Y"') ||
-          body.contains('"isAvailable":true') ||
-          body.contains('showtimes-list');
+      final hasShowtimeMarkers = dateResponse.body.contains('data-online="Y"') ||
+          dateResponse.body.contains('"isAvailable":true') ||
+          dateResponse.body.contains('showtimes-list');
+
+      final isLive = cityBookingsOpen || (stayedOnBuyTickets && hasShowtimeMarkers);
 
       setState(() {
         movie.lastChecked = nowStr;
-        if (response.statusCode == 403 || response.statusCode == 429) {
-          movie.statusMessage = 'Rate-limited / WAF block (${response.statusCode})';
-        } else if (stayedOnBuyTickets && hasShowtimeMarkers) {
+        if (isLive) {
           final wasAlreadyLive = movie.ticketsLive;
           movie.ticketsLive = true;
           movie.statusMessage = 'TICKETS LIVE in ${movie.city.toUpperCase()}!';
@@ -271,7 +300,8 @@ class _TrackerHomeScreenState extends State<TrackerHomeScreen> {
           }
         } else {
           movie.ticketsLive = false;
-          movie.statusMessage = 'Not open yet (checked ${movie.targetDate})';
+          movie.statusMessage =
+              'Not open yet (${_fastMode ? "15s+jitter" : "60s+jitter"})';
         }
       });
     } catch (e) {
@@ -289,7 +319,9 @@ class _TrackerHomeScreenState extends State<TrackerHomeScreen> {
       'Ticket Availability Alerts',
       channelDescription: 'Notifies when BookMyShow tickets open',
       importance: Importance.max,
-      priority: Priority.high,
+      priority: Priority.max,
+      playSound: true,
+      enableVibration: true,
     );
 
     await notificationsPlugin.show(
@@ -306,6 +338,21 @@ class _TrackerHomeScreenState extends State<TrackerHomeScreen> {
       appBar: AppBar(
         title: const Text('BMS URL Ticket Tracker'),
         actions: [
+          Row(
+            children: [
+              Text(
+                _fastMode ? '15s' : '60s',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              Switch(
+                value: _fastMode,
+                onChanged: (val) {
+                  setState(() => _fastMode = val);
+                  _startSequentialMonitor();
+                },
+              ),
+            ],
+          ),
           IconButton(
             icon: _isChecking
                 ? const SizedBox(
